@@ -124,26 +124,9 @@ local function cycle_english_subs()
     mp.osd_message(string.format("Subtitle: %s", next_info.title), 2)
 end
 
--- Check if file path is in allowed folders on F: drive
-local function is_allowed_path()
-    local path = mp.get_property("path", "")
-    if not path or path == "" then
-        return false
-    end
-    local lower_path = path:lower()
-    return lower_path:find("^f:/movies/") 
-        or lower_path:find("^f:/youtube/") 
-        or lower_path:find("^f:/anime/")
-        or lower_path:find("^f:\\movies\\") 
-        or lower_path:find("^f:\\youtube\\") 
-        or lower_path:find("^f:\\anime\\")
-end
-
 -- TRIGGERS
 mp.register_event("file-loaded", function()
-    if is_allowed_path() then
-        mp.add_timeout(0.25, auto_select_tracks)
-    end
+    mp.add_timeout(0.25, auto_select_tracks)
 end)
 
 mp.register_script_message("cycle-english-subs", cycle_english_subs)
