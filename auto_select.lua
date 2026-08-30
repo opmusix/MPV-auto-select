@@ -1,4 +1,3 @@
--- pure_subbed_matcher.lua
 local mp = require 'mp'
 local utils = require 'mp.utils'
 local msg = require "mp.msg"
@@ -13,66 +12,36 @@ local function is_jpn_audio(lang, title)
     return lang == "ja" or lang == "jpn" or lang == "jp" or title:find("japanese") or title:find("jpn")
 end
 
--- ONLY allow English language
-local function is_english_subtitle(lang)
-    lang = normalize(lang)
-    return lang == "en" or lang == "eng" or lang == "english"
-end
-
--- BLACKLIST: Non-English languages
-local function is_blocked_language(lang)
-    lang = normalize(lang)
-    local blocked_langs = {
-        "fr", "french",
-        "es", "spanish", "castilian",
-        "de", "german", "deutsch",
-        "it", "italian", "italiano",
-        "pt", "portuguese", "português", "portugues",
-        "ru", "russian", "russkiy",
-        "zh", "chinese", "mandarin", "cantonese",
-        "ja", "japanese",
-        "ko", "korean",
-        "bn", "bangla", "bengali",
-        "ar", "arabic",
-        "tr", "turkish",
-        "pl", "polish",
-        "nl", "dutch",
-        "sv", "swedish",
-        "da", "danish",
-        "fi", "finnish",
-        "no", "norwegian",
-        "hu", "hungarian",
-        "ro", "romanian",
-        "cs", "czech",
-        "el", "greek",
-        "he", "hebrew",
-        "hi", "hindi",
-        "ta", "tamil",
-        "te", "telugu",
-        "th", "thai",
-        "vi", "vietnamese",
-        "id", "indonesian",
-        "ms", "malay",
-        "uk", "ukrainian",
-        "bg", "bulgarian",
-        "hr", "croatian",
-        "sr", "serbian",
-        "sk", "slovak",
-        "sl", "slovenian",
-    }
+-- Check for English language variants (en, eng, en-US, en-GB, enm, etc.)
+local function is_english_subtitle(lang, title)
+    lang, title = normalize(lang), normalize(title)
     
-    for _, blocked in ipairs(blocked_langs) do
-        if lang == blocked then
-            return true
-        end
+    -- Matches any tag starting with 'en' (en, eng, en-us, enm, etc.) or 'english'
+    if lang:find("^en") or lang == "english" then
+        return true
     end
+    
+    -- Fallback for untagged tracks that state English in the track title
+    if (lang == "" or lang == "und" or lang == "unk") and (title:find("english") or title:find("eng")) then
+        return true
+    end
+    
     return false
 end
 
 -- Block Signs/Songs (any variation)
 local function is_signs_songs(title)
     title = normalize(title)
-    return title:find("sign") or title:find("song")
+    return title:find("sign") or title:find("song") or title:find("s&s")
+end
+
+-- Extract proper display title for OSD
+local function get_track_display_name(t)
+    if t.title and t.title ~= "" then
+        return t.title
+    end
+    local lang_str = (t.lang and t.lang ~= "") and t.lang:upper() or "ENG"
+    return string.format("Track %d [%s]", t.id, lang_str)
 end
 
 -- CORE AUTO-SELECT LOGIC
@@ -88,7 +57,7 @@ local function auto_select_tracks()
             end
         elseif t.type == "sub" then
             -- Must be English AND not Signs/Songs
-            if is_english_subtitle(t.lang) and not is_blocked_language(t.lang) and not is_signs_songs(t.title) then
+            if is_english_subtitle(t.lang, t.title) and not is_signs_songs(t.title) then
                 if not best_sid then
                     best_sid = t.id
                 end
@@ -121,14 +90,13 @@ local function cycle_english_subs()
     local tracks = mp.get_property_native("track-list", {})
     local current_sid = mp.get_property_number("sid", -1)
     
-    -- Collect valid English subtitles (not Signs/Songs)
     local valid_subs = {}
     local valid_subs_info = {}
     
     for _, t in ipairs(tracks) do
-        if t.type == "sub" and is_english_subtitle(t.lang) and not is_blocked_language(t.lang) and not is_signs_songs(t.title) then
+        if t.type == "sub" and is_english_subtitle(t.lang, t.title) and not is_signs_songs(t.title) then
             table.insert(valid_subs, t.id)
-            table.insert(valid_subs_info, {id = t.id, title = t.title})
+            table.insert(valid_subs_info, {id = t.id, title = get_track_display_name(t)})
         end
     end
     
@@ -139,7 +107,7 @@ local function cycle_english_subs()
     -- Find current position
     local current_idx = 0
     for i, id in ipairs(valid_subs) do
-        if id == current_sid then
+        if id == current_sid or (id == "no" and current_sid == -1) then
             current_idx = i
             break
         end
@@ -152,14 +120,30 @@ local function cycle_english_subs()
     
     mp.commandv("set", "sid", next_sid)
     
-    -- Show OSD
-    local sub_name = next_info.title or "None"
-    mp.osd_message(string.format("Subtitle: %s", sub_name), 2)
+    -- Show OSD with full title name
+    mp.osd_message(string.format("Subtitle: %s", next_info.title), 2)
+end
+
+-- Check if file path is in allowed folders on F: drive
+local function is_allowed_path()
+    local path = mp.get_property("path", "")
+    if not path or path == "" then
+        return false
+    end
+    local lower_path = path:lower()
+    return lower_path:find("^f:/movies/") 
+        or lower_path:find("^f:/youtube/") 
+        or lower_path:find("^f:/anime/")
+        or lower_path:find("^f:\\movies\\") 
+        or lower_path:find("^f:\\youtube\\") 
+        or lower_path:find("^f:\\anime\\")
 end
 
 -- TRIGGERS
 mp.register_event("file-loaded", function()
-    mp.add_timeout(0.25, auto_select_tracks)
+    if is_allowed_path() then
+        mp.add_timeout(0.25, auto_select_tracks)
+    end
 end)
 
 mp.register_script_message("cycle-english-subs", cycle_english_subs)
