@@ -21,14 +21,22 @@ local valid_subs = {}
 local current_audio_idx = 1
 local current_sub_idx = 1
 
-local function normalize(val)
-    return (val or ""):lower():gsub("%s+", "")
+-- Symmetrical ASCII normalization
+local function normalize_str(s)
+    if not s then return "" end
+    s = s:lower()
+    s = s:gsub("%p", " "):gsub("%s+", " "):gsub("^%s*(.-)%s*$", "%1")
+    return s
 end
 
+-- Plain-text literal pattern search
 local function is_match(text, keyword_list)
-    text = normalize(text)
+    local clean_text = normalize_str(text)
     for _, kw in ipairs(keyword_list) do
-        if text:find(kw) then return true end
+        local clean_kw = normalize_str(kw)
+        if clean_kw ~= "" and clean_text:find(clean_kw, 1, true) then
+            return true
+        end
     end
     return false
 end
@@ -39,8 +47,10 @@ end
 local function analyze_tracks()
     valid_audio = {}
     valid_subs = {}
+    current_audio_idx = 1
+    current_sub_idx = 1
     
-    local tracks = mp.get_property_native("track-list", {})
+    local tracks = mp.get_property_native("track-list", {}) or {}
     local sub_count = 0
 
     for _, t in ipairs(tracks) do
@@ -91,12 +101,10 @@ local function auto_setup()
 
     if #valid_audio > 1 then
         mp.set_property("aid", valid_audio[1].id)
-        current_audio_idx = 1
     end
 
     if #valid_subs > 1 then 
         mp.set_property("sid", valid_subs[1].id)
-        current_sub_idx = 1
     else
         mp.set_property("sid", "no")
     end
@@ -128,8 +136,14 @@ local function adjust_sub_scale(amount)
     local new_scale = current + tonumber(amount)
     if new_scale < 0.1 then new_scale = 0.1 end
     mp.set_property("sub-scale", new_scale)
-    -- Displaying for 1 second instead of 2 makes it feel smoother when spamming/holding the key
     mp.osd_message(string.format("Sub Scale: %.2fx", new_scale), 1)
+end
+
+-- Debug Dump Script Message
+local function dump_tracks()
+    for i, a in ipairs(valid_audio) do msg.info(("Audio %d: id=%s name=%s"):format(i, tostring(a.id), a.name)) end
+    for i, s in ipairs(valid_subs) do msg.info(("Sub %d: id=%s name=%s"):format(i, tostring(s.id), s.name)) end
+    mp.osd_message(string.format("Filtered: %d Audio, %d Subs", #valid_audio - 1, #valid_subs - 1), 3)
 end
 
 -- ==========================================
@@ -138,4 +152,5 @@ end
 mp.register_event("file-loaded", auto_setup)
 mp.register_script_message("cycle-filtered-subs", cycle_subs)
 mp.register_script_message("cycle-filtered-audio", cycle_audio)
-mp.register_script_message("adjust-sub-scale", adjust_sub_scale)v
+mp.register_script_message("adjust-sub-scale", adjust_sub_scale)
+mp.register_script_message("autoselect-dump", dump_tracks)
