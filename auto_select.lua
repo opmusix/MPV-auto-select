@@ -1,132 +1,141 @@
 local mp = require 'mp'
-local utils = require 'mp.utils'
-local msg = require "mp.msg"
+local msg = require 'mp.msg'
 
--- HELPERS
+-- ==========================================
+-- SMART KEYWORDS
+-- ==========================================
+local AUDIO_LANGS = {
+    jp = { "ja", "jpn", "japanese" },
+    en = { "en", "eng", "english" },
+    hi = { "hi", "hin", "hindi" }
+}
+
+local SUB_EXCLUDE = { "sign", "song", "s&s", "forced", "op", "ed", "commentary", "raw" }
+local SUB_INCLUDE = { "en", "eng", "english", "dialogue", "full" }
+
+-- ==========================================
+-- STATE VARIABLES
+-- ==========================================
+local valid_audio = {}
+local valid_subs = {}
+local current_audio_idx = 1
+local current_sub_idx = 1
+
 local function normalize(val)
-    return (val or ""):lower()
+    return (val or ""):lower():gsub("%s+", "")
 end
 
-local function is_jpn_audio(lang, title)
-    lang, title = normalize(lang), normalize(title)
-    return lang == "ja" or lang == "jpn" or lang == "jp" or title:find("japanese") or title:find("jpn")
-end
-
--- Check for English language variants (en, eng, en-US, en-GB, enm, etc.)
-local function is_english_subtitle(lang, title)
-    lang, title = normalize(lang), normalize(title)
-    
-    -- Matches any tag starting with 'en' (en, eng, en-us, enm, etc.) or 'english'
-    if lang:find("^en") or lang == "english" then
-        return true
+local function is_match(text, keyword_list)
+    text = normalize(text)
+    for _, kw in ipairs(keyword_list) do
+        if text:find(kw) then return true end
     end
-    
-    -- Fallback for untagged tracks that state English in the track title
-    if (lang == "" or lang == "und" or lang == "unk") and (title:find("english") or title:find("eng")) then
-        return true
-    end
-    
     return false
 end
 
--- Block Signs/Songs (any variation)
-local function is_signs_songs(title)
-    title = normalize(title)
-    return title:find("sign") or title:find("song") or title:find("s&s")
-end
-
--- Extract proper display title for OSD
-local function get_track_display_name(t)
-    if t.title and t.title ~= "" then
-        return t.title
-    end
-    local lang_str = (t.lang and t.lang ~= "") and t.lang:upper() or "ENG"
-    return string.format("Track %d [%s]", t.id, lang_str)
-end
-
--- CORE AUTO-SELECT LOGIC
-local function auto_select_tracks()
+-- ==========================================
+-- TRACK FILTERING
+-- ==========================================
+local function analyze_tracks()
+    valid_audio = {}
+    valid_subs = {}
+    
     local tracks = mp.get_property_native("track-list", {})
-    local target_aid = nil
-    local best_sid = nil
+    local sub_count = 0
 
     for _, t in ipairs(tracks) do
+        local lang = t.lang or ""
+        local title = t.title or ""
+        local combined_meta = lang .. " " .. title
+
+        -- AUDIO FILTERING
         if t.type == "audio" then
-            if is_jpn_audio(t.lang, t.title) and not target_aid then
-                target_aid = t.id
+            if is_match(combined_meta, AUDIO_LANGS.jp) then
+                table.insert(valid_audio, { id = t.id, name = "Japanese", priority = 1 })
+            elseif is_match(combined_meta, AUDIO_LANGS.en) then
+                table.insert(valid_audio, { id = t.id, name = "English", priority = 2 })
+            elseif is_match(combined_meta, AUDIO_LANGS.hi) then
+                table.insert(valid_audio, { id = t.id, name = "Hindi", priority = 3 })
             end
+
+        -- SUBTITLE FILTERING
         elseif t.type == "sub" then
-            -- Must be English AND not Signs/Songs
-            if is_english_subtitle(t.lang, t.title) and not is_signs_songs(t.title) then
-                if not best_sid then
-                    best_sid = t.id
+            if not is_match(combined_meta, SUB_EXCLUDE) then
+                if is_match(combined_meta, SUB_INCLUDE) or lang == "" or lang == "und" then
+                    sub_count = sub_count + 1
+                    table.insert(valid_subs, { id = t.id, name = "Temp" })
                 end
             end
         end
     end
 
-    -- Apply Japanese Audio
-    if target_aid then
-        if mp.get_property_number("aid", -1) ~= target_aid then
-            mp.commandv("set", "aid", target_aid)
-            msg.info("Forced Japanese Audio (ID: " .. target_aid .. ")")
+    table.sort(valid_audio, function(a, b) return a.priority < b.priority end)
+
+    if sub_count == 1 then
+        valid_subs[1].name = "English"
+    elseif sub_count > 1 then
+        for i, sub in ipairs(valid_subs) do
+            sub.name = "English " .. i
         end
     end
 
-    -- Apply English Subtitle
-    if best_sid then
-        if mp.get_property_number("sid", -1) ~= best_sid then
-            mp.commandv("set", "sid", best_sid)
-            msg.info("Forced English Subtitle (ID: " .. best_sid .. ")")
-        end
+    table.insert(valid_subs, { id = "no", name = "None" })
+    table.insert(valid_audio, { id = "no", name = "None" })
+end
+
+-- ==========================================
+-- AUTO-APPLY ON LOAD
+-- ==========================================
+local function auto_setup()
+    analyze_tracks()
+
+    if #valid_audio > 1 then
+        mp.set_property("aid", valid_audio[1].id)
+        current_audio_idx = 1
+    end
+
+    if #valid_subs > 1 then 
+        mp.set_property("sid", valid_subs[1].id)
+        current_sub_idx = 1
     else
-        mp.commandv("set", "sid", "no")
-        msg.warn("No suitable English subtitle found.")
+        mp.set_property("sid", "no")
     end
 end
 
--- CUSTOM CYCLE FUNCTION (English subs + none)
-local function cycle_english_subs()
-    local tracks = mp.get_property_native("track-list", {})
-    local current_sid = mp.get_property_number("sid", -1)
+-- ==========================================
+-- CUSTOM CYCLERS & SCALERS
+-- ==========================================
+local function cycle_subs()
+    if #valid_subs == 0 then return end
+    current_sub_idx = (current_sub_idx % #valid_subs) + 1
+    local next_sub = valid_subs[current_sub_idx]
     
-    local valid_subs = {}
-    local valid_subs_info = {}
-    
-    for _, t in ipairs(tracks) do
-        if t.type == "sub" and is_english_subtitle(t.lang, t.title) and not is_signs_songs(t.title) then
-            table.insert(valid_subs, t.id)
-            table.insert(valid_subs_info, {id = t.id, title = get_track_display_name(t)})
-        end
-    end
-    
-    -- Add "none" option
-    table.insert(valid_subs, "no")
-    table.insert(valid_subs_info, {id = "no", title = "None"})
-    
-    -- Find current position
-    local current_idx = 0
-    for i, id in ipairs(valid_subs) do
-        if id == current_sid or (id == "no" and current_sid == -1) then
-            current_idx = i
-            break
-        end
-    end
-    
-    -- Cycle to next
-    local next_idx = (current_idx % #valid_subs) + 1
-    local next_sid = valid_subs[next_idx]
-    local next_info = valid_subs_info[next_idx]
-    
-    mp.commandv("set", "sid", next_sid)
-    
-    -- Show OSD with full title name
-    mp.osd_message(string.format("Subtitle: %s", next_info.title), 2)
+    mp.set_property("sid", next_sub.id)
+    mp.osd_message("Subtitle: " .. next_sub.name, 2)
 end
 
--- TRIGGERS
-mp.register_event("file-loaded", function()
-    mp.add_timeout(0.25, auto_select_tracks)
-end)
+local function cycle_audio()
+    if #valid_audio == 0 then return end
+    current_audio_idx = (current_audio_idx % #valid_audio) + 1
+    local next_audio = valid_audio[current_audio_idx]
+    
+    mp.set_property("aid", next_audio.id)
+    mp.osd_message("Audio: " .. next_audio.name, 2)
+end
 
-mp.register_script_message("cycle-english-subs", cycle_english_subs)
+local function adjust_sub_scale(amount)
+    local current = mp.get_property_number("sub-scale", 1.0)
+    local new_scale = current + tonumber(amount)
+    if new_scale < 0.1 then new_scale = 0.1 end
+    mp.set_property("sub-scale", new_scale)
+    -- Displaying for 1 second instead of 2 makes it feel smoother when spamming/holding the key
+    mp.osd_message(string.format("Sub Scale: %.2fx", new_scale), 1)
+end
+
+-- ==========================================
+-- HOOKS & BINDS
+-- ==========================================
+mp.register_event("file-loaded", auto_setup)
+mp.register_script_message("cycle-filtered-subs", cycle_subs)
+mp.register_script_message("cycle-filtered-audio", cycle_audio)
+mp.register_script_message("adjust-sub-scale", adjust_sub_scale)v
