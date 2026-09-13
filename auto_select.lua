@@ -51,9 +51,10 @@ local function analyze_tracks()
     current_sub_idx = 1
     
     local tracks = mp.get_property_native("track-list", {}) or {}
-    local sub_count = 0
+    local global_track_idx = 0
 
     for _, t in ipairs(tracks) do
+        global_track_idx = global_track_idx + 1
         local lang = t.lang or ""
         local title = t.title or ""
         local combined_meta = lang .. " " .. title
@@ -61,33 +62,55 @@ local function analyze_tracks()
         -- AUDIO FILTERING
         if t.type == "audio" then
             if is_match(combined_meta, AUDIO_LANGS.jp) then
-                table.insert(valid_audio, { id = t.id, name = "Japanese", priority = 1 })
+                table.insert(valid_audio, { id = t.id, name = "Japanese", priority = 1, original_index = global_track_idx })
             elseif is_match(combined_meta, AUDIO_LANGS.en) then
-                table.insert(valid_audio, { id = t.id, name = "English", priority = 2 })
+                table.insert(valid_audio, { id = t.id, name = "English", priority = 2, original_index = global_track_idx })
             elseif is_match(combined_meta, AUDIO_LANGS.hi) then
-                table.insert(valid_audio, { id = t.id, name = "Hindi", priority = 3 })
+                table.insert(valid_audio, { id = t.id, name = "Hindi", priority = 3, original_index = global_track_idx })
             end
 
         -- SUBTITLE FILTERING
         elseif t.type == "sub" then
             if not is_match(combined_meta, SUB_EXCLUDE) then
                 if is_match(combined_meta, SUB_INCLUDE) or lang == "" or lang == "und" then
-                    sub_count = sub_count + 1
-                    table.insert(valid_subs, { id = t.id, name = "Temp" })
+                    table.insert(valid_subs, { id = t.id, name = "English", original_index = global_track_idx })
                 end
             end
         end
     end
 
-    table.sort(valid_audio, function(a, b) return a.priority < b.priority end)
+    -- Sort by priority, then by original file order to ensure stable, predictable numbering
+    table.sort(valid_audio, function(a, b)
+        if a.priority ~= b.priority then
+            return a.priority < b.priority
+        else
+            return a.original_index < b.original_index
+        end
+    end)
 
-    if sub_count == 1 then
-        valid_subs[1].name = "English"
-    elseif sub_count > 1 then
-        for i, sub in ipairs(valid_subs) do
-            sub.name = "English " .. i
+    table.sort(valid_subs, function(a, b)
+        return a.original_index < b.original_index
+    end)
+
+    -- Helper to number duplicate names (e.g., "English" -> "English 1", "English 2")
+    local function resolve_duplicate_names(track_list)
+        local name_counts = {}
+        for _, track in ipairs(track_list) do
+            name_counts[track.name] = (name_counts[track.name] or 0) + 1
+        end
+        
+        local name_indices = {}
+        for _, track in ipairs(track_list) do
+            if name_counts[track.name] > 1 then
+                name_indices[track.name] = (name_indices[track.name] or 0) + 1
+                track.name = track.name .. " " .. name_indices[track.name]
+            end
         end
     end
+
+    -- Apply numbering to both audio and subs if there are duplicates
+    resolve_duplicate_names(valid_audio)
+    resolve_duplicate_names(valid_subs)
 
     table.insert(valid_subs, { id = "no", name = "None" })
     table.insert(valid_audio, { id = "no", name = "None" })
