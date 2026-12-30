@@ -2,24 +2,44 @@ local mp = require 'mp'
 local msg = require 'mp.msg'
 
 -- ==========================================
--- SMART KEYWORDS
+-- CONFIGURATION & SMART KEYWORDS
 -- ==========================================
+-- If true, subtitle tracks with no language tag ("" or "und") are allowed
+-- as long as they aren't flagged or matched by SUB_EXCLUDE.
+-- Set to false to require an explicit English language tag.
+local ALLOW_UNKNOWN_SUB_LANG = true
+
 local AUDIO_LANGS = {
-    jp = { "ja", "jpn", "japanese" },
+    jp = { "ja", "jp", "jpn", "jap", "japanese" },
     en = { "en", "eng", "english" },
-    hi = { "hi", "hin", "hindi" }
+    hi = { "hi", "hin", "hindi" },
+    zh = { "zh", "zho", "chi", "chs", "cht", "cmn", "chinese", "mandarin" }
 }
 
-local SUB_EXCLUDE = { "sign", "song", "s&s", "forced", "op", "ed", "commentary", "raw" }
-local SUB_INCLUDE = { "en", "eng", "english", "dialogue", "full" }
+local AUDIO_PRIORITY = {
+    { name = "Japanese", priority = 1, keywords = AUDIO_LANGS.jp },
+    { name = "English",  priority = 2, keywords = AUDIO_LANGS.en },
+    { name = "Hindi",    priority = 3, keywords = AUDIO_LANGS.hi },
+    { name = "Chinese",  priority = 4, keywords = AUDIO_LANGS.zh },
+}
+
+-- Language-only match for subtitles (do NOT put "full" or "dialogue" here)
+local SUB_LANGS_EN = { "en", "eng", "english" }
+
+-- Title keywords to exclude from subtitles
+local SUB_EXCLUDE = {
+    "sign", "signs", "song", "songs", "s s",
+    "forced", "op", "ed", "commentary", "raw",
+    "dub", "dubs", "dubbed", "dubtitle", "dubtitles",
+    "sdh", "cc", "closed caption", "closed captions",
+    "hearing impaired", "impaired"
+}
 
 -- ==========================================
 -- STATE VARIABLES
 -- ==========================================
 local valid_audio = {}
 local valid_subs = {}
-local current_audio_idx = 1
-local current_sub_idx = 1
 
 -- Symmetrical ASCII normalization
 local function normalize_str(s)
@@ -29,16 +49,65 @@ local function normalize_str(s)
     return s
 end
 
--- Plain-text literal pattern search
+-- Whole-word pattern search (prevents matching "ed" inside "retimed", "en" inside "french", etc.)
 local function is_match(text, keyword_list)
     local clean_text = normalize_str(text)
+    if clean_text == "" then return false end
+
     for _, kw in ipairs(keyword_list) do
         local clean_kw = normalize_str(kw)
-        if clean_kw ~= "" and clean_text:find(clean_kw, 1, true) then
-            return true
+        if clean_kw ~= "" then
+            local pattern = "%f[%a]" .. clean_kw .. "%f[%A]"
+            if clean_text:find(pattern) then
+                return true
+            end
         end
     end
     return false
+end
+
+local function is_unknown_lang(clean_lang)
+    return clean_lang == "" or clean_lang == "und"
+end
+
+local function detect_audio_lang(source)
+    if source == "" then return nil end
+    for _, entry in ipairs(AUDIO_PRIORITY) do
+        if is_match(source, entry.keywords) then
+            return entry
+        end
+    end
+    return nil
+end
+
+local function track_id_str(id)
+    if type(id) == "number" then
+        return string.format("%d", id)
+    end
+    return tostring(id)
+end
+
+local function format_osd_name(track)
+    if track.title and track.title ~= "" then
+        return track.name .. " — " .. track.title
+    end
+    return track.name
+end
+
+local function find_current_index(list, prop_name)
+    local current_id = mp.get_property(prop_name)
+    local current_num = tonumber(current_id)
+
+    for i, track in ipairs(list) do
+        if current_num and type(track.id) == "number" then
+            if current_num == track.id then
+                return i
+            end
+        elseif current_id == tostring(track.id) then
+            return i
+        end
+    end
+    return 0
 end
 
 -- ==========================================
@@ -47,58 +116,74 @@ end
 local function analyze_tracks()
     valid_audio = {}
     valid_subs = {}
-    current_audio_idx = 1
-    current_sub_idx = 1
-    
-    local tracks = mp.get_property_native("track-list", {}) or {}
-    local global_track_idx = 0
 
-    for _, t in ipairs(tracks) do
-        global_track_idx = global_track_idx + 1
-        local lang = t.lang or ""
+    local tracks = mp.get_property_native("track-list", {}) or {}
+
+    for global_track_idx, t in ipairs(tracks) do
+        local clean_lang = normalize_str(t.lang)
         local title = t.title or ""
-        local combined_meta = lang .. " " .. title
+        local unknown_lang = is_unknown_lang(clean_lang)
 
         -- AUDIO FILTERING
         if t.type == "audio" then
-            if is_match(combined_meta, AUDIO_LANGS.jp) then
-                table.insert(valid_audio, { id = t.id, name = "Japanese", priority = 1, original_index = global_track_idx })
-            elseif is_match(combined_meta, AUDIO_LANGS.en) then
-                table.insert(valid_audio, { id = t.id, name = "English", priority = 2, original_index = global_track_idx })
-            elseif is_match(combined_meta, AUDIO_LANGS.hi) then
-                table.insert(valid_audio, { id = t.id, name = "Hindi", priority = 3, original_index = global_track_idx })
+            local matched = detect_audio_lang(clean_lang)
+            if not matched and unknown_lang then
+                matched = detect_audio_lang(title)
+            end
+
+            if matched then
+                table.insert(valid_audio, {
+                    id = t.id,
+                    name = matched.name,
+                    title = title,
+                    priority = matched.priority,
+                    original_index = global_track_idx
+                })
             end
 
         -- SUBTITLE FILTERING
         elseif t.type == "sub" then
-            if not is_match(combined_meta, SUB_EXCLUDE) then
-                if is_match(combined_meta, SUB_INCLUDE) or lang == "" or lang == "und" then
-                    table.insert(valid_subs, { id = t.id, name = "English", original_index = global_track_idx })
-                end
+            -- 1. Reject via native mpv track flags (catches forced, SDH/hearing-impaired, commentary)
+            local excluded_by_flag = t.forced or t["hearing-impaired"] or t.commentary
+
+            -- 2. Reject via title keywords (Signs & Songs, Dubtitles, SDH, etc.)
+            local excluded_by_title = is_match(title, SUB_EXCLUDE)
+
+            -- 3. Require English language tag (or untagged if ALLOW_UNKNOWN_SUB_LANG is enabled)
+            local is_english = is_match(clean_lang, SUB_LANGS_EN)
+            local valid_lang = is_english or (unknown_lang and (is_match(title, SUB_LANGS_EN) or ALLOW_UNKNOWN_SUB_LANG))
+
+            if not excluded_by_flag and not excluded_by_title and valid_lang then
+                table.insert(valid_subs, {
+                    id = t.id,
+                    name = "English",
+                    title = title,
+                    original_index = global_track_idx
+                })
             end
         end
     end
 
-    -- Sort by priority, then by original file order to ensure stable, predictable numbering
+    -- Sort audio by language priority, then original file order
     table.sort(valid_audio, function(a, b)
         if a.priority ~= b.priority then
             return a.priority < b.priority
-        else
-            return a.original_index < b.original_index
         end
+        return a.original_index < b.original_index
     end)
 
+    -- Keep subtitles in original file order
     table.sort(valid_subs, function(a, b)
         return a.original_index < b.original_index
     end)
 
-    -- Helper to number duplicate names (e.g., "English" -> "English 1", "English 2")
+    -- Number duplicate names (e.g., "English" -> "English 1", "English 2")
     local function resolve_duplicate_names(track_list)
         local name_counts = {}
         for _, track in ipairs(track_list) do
             name_counts[track.name] = (name_counts[track.name] or 0) + 1
         end
-        
+
         local name_indices = {}
         for _, track in ipairs(track_list) do
             if name_counts[track.name] > 1 then
@@ -108,12 +193,11 @@ local function analyze_tracks()
         end
     end
 
-    -- Apply numbering to both audio and subs if there are duplicates
     resolve_duplicate_names(valid_audio)
     resolve_duplicate_names(valid_subs)
 
-    table.insert(valid_subs, { id = "no", name = "None" })
-    table.insert(valid_audio, { id = "no", name = "None" })
+    table.insert(valid_subs, { id = "no", name = "None", title = "" })
+    table.insert(valid_audio, { id = "no", name = "None", title = "" })
 end
 
 -- ==========================================
@@ -123,11 +207,11 @@ local function auto_setup()
     analyze_tracks()
 
     if #valid_audio > 1 then
-        mp.set_property("aid", valid_audio[1].id)
+        mp.set_property("aid", track_id_str(valid_audio[1].id))
     end
 
-    if #valid_subs > 1 then 
-        mp.set_property("sid", valid_subs[1].id)
+    if #valid_subs > 1 then
+        mp.set_property("sid", track_id_str(valid_subs[1].id))
     else
         mp.set_property("sid", "no")
     end
@@ -138,34 +222,39 @@ end
 -- ==========================================
 local function cycle_subs()
     if #valid_subs == 0 then return end
-    current_sub_idx = (current_sub_idx % #valid_subs) + 1
-    local next_sub = valid_subs[current_sub_idx]
-    
-    mp.set_property("sid", next_sub.id)
-    mp.osd_message("Subtitle: " .. next_sub.name, 2)
+    local current_idx = find_current_index(valid_subs, "sid")
+    local next_idx = (current_idx % #valid_subs) + 1
+    local next_sub = valid_subs[next_idx]
+    mp.set_property("sid", track_id_str(next_sub.id))
+    mp.osd_message("Subtitle: " .. format_osd_name(next_sub), 2)
 end
 
 local function cycle_audio()
     if #valid_audio == 0 then return end
-    current_audio_idx = (current_audio_idx % #valid_audio) + 1
-    local next_audio = valid_audio[current_audio_idx]
-    
-    mp.set_property("aid", next_audio.id)
-    mp.osd_message("Audio: " .. next_audio.name, 2)
+    local current_idx = find_current_index(valid_audio, "aid")
+    local next_idx = (current_idx % #valid_audio) + 1
+    local next_audio = valid_audio[next_idx]
+    mp.set_property("aid", track_id_str(next_audio.id))
+    mp.osd_message("Audio: " .. format_osd_name(next_audio), 2)
 end
 
 local function adjust_sub_scale(amount)
+    local delta = tonumber(amount)
+    if not delta then return end
     local current = mp.get_property_number("sub-scale", 1.0)
-    local new_scale = current + tonumber(amount)
-    if new_scale < 0.1 then new_scale = 0.1 end
-    mp.set_property("sub-scale", new_scale)
+    local new_scale = math.max(0.1, current + delta)
+    mp.set_property_number("sub-scale", new_scale)
     mp.osd_message(string.format("Sub Scale: %.2fx", new_scale), 1)
 end
 
 -- Debug Dump Script Message
 local function dump_tracks()
-    for i, a in ipairs(valid_audio) do msg.info(("Audio %d: id=%s name=%s"):format(i, tostring(a.id), a.name)) end
-    for i, s in ipairs(valid_subs) do msg.info(("Sub %d: id=%s name=%s"):format(i, tostring(s.id), s.name)) end
+    for i, a in ipairs(valid_audio) do
+        msg.info(("Audio %d: id=%s name=%s title=%s"):format(i, tostring(a.id), a.name, a.title or ""))
+    end
+    for i, s in ipairs(valid_subs) do
+        msg.info(("Sub %d: id=%s name=%s title=%s"):format(i, tostring(s.id), s.name, s.title or ""))
+    end
     mp.osd_message(string.format("Filtered: %d Audio, %d Subs", #valid_audio - 1, #valid_subs - 1), 3)
 end
 
